@@ -731,7 +731,33 @@ async function generarGastosFijos(env) {
       const ult = await env.DB.prepare("SELECT monto FROM cuentas_pagar WHERE gasto_fijo_id = ? AND estimado = 0 ORDER BY vence DESC LIMIT 1").bind(g.id).first();
       if (ult && Number(ult.monto) > 0) montoUsar = Number(ult.monto);
     }
+    if (g.frecuencia === "semanal") {
+      // Un pago por cada semana: dia = día de la semana (1 lunes … 7 domingo). Desde hoy hasta fin del mes siguiente.
+      const ult = periodos[periodos.length - 1];
+      const fin = ult.anio + "-" + String(ult.mes).padStart(2, "0") + "-" + String(ultimoDiaMes(ult.anio, ult.mes)).padStart(2, "0");
+      const objetivo = (Math.min(Math.max(1, Number(g.dia) || 5), 7)) % 7; // getUTCDay: 0 domingo
+      let f = hoy;
+      while (new Date(f + "T12:00:00Z").getUTCDay() !== objetivo) f = sumarDias(f, 1);
+      for (; f <= fin; f = sumarDias(f, 7)) {
+        stmts.push(env.DB.prepare(
+          `INSERT INTO cuentas_pagar (tipo, concepto, vence, monto, estimado, gasto_fijo_id, periodo, origen)
+           VALUES ('gasto_fijo', ?, ?, ?, ?, ?, ?, 'GASTO_FIJO') ON CONFLICT (gasto_fijo_id, periodo) DO NOTHING`
+        ).bind(g.concepto, f, montoUsar, Number(g.variable) === 1 ? 1 : 0, g.id, f));
+      }
+      continue;
+    }
     for (const p of periodos) {
+      if (g.frecuencia === "diaria") {
+        // Pago diario: una sola cuenta al mes (fin de mes) por monto diario × días; el mes en curso, solo los días que quedan.
+        const ud = ultimoDiaMes(p.anio, p.mes);
+        const periodo = p.anio + "-" + String(p.mes).padStart(2, "0");
+        const dias = periodo === hoy.slice(0, 7) ? ud - Number(hoy.slice(8, 10)) + 1 : ud;
+        stmts.push(env.DB.prepare(
+          `INSERT INTO cuentas_pagar (tipo, concepto, vence, monto, estimado, gasto_fijo_id, periodo, origen, nota)
+           VALUES ('gasto_fijo', ?, ?, ?, 0, ?, ?, 'GASTO_FIJO', ?) ON CONFLICT (gasto_fijo_id, periodo) DO NOTHING`
+        ).bind(g.concepto, periodo + "-" + String(ud).padStart(2, "0"), (Number(g.monto) || 0) * dias, g.id, periodo, dias + " días × " + (Number(g.monto) || 0)));
+        continue;
+      }
       if (g.frecuencia !== "mensual" && !meses.includes(p.mes)) continue;
       const dia = Math.min(Math.max(1, Number(g.dia) || 1), ultimoDiaMes(p.anio, p.mes));
       const periodo = p.anio + "-" + String(p.mes).padStart(2, "0");
@@ -860,22 +886,29 @@ async function cxpGastoFijo(env, body) {
   }
   const concepto = String(v.concepto || "").trim();
   const dia = Number(v.dia);
-  const frecuencia = ["mensual", "semestral", "anual"].includes(v.frecuencia) ? v.frecuencia : "mensual";
-  const meses = frecuencia === "mensual" ? "" : String(v.meses || "").replace(/[^\d,]/g, "");
+  const frecuencia = ["mensual", "semestral", "anual", "semanal", "diaria"].includes(v.frecuencia) ? v.frecuencia : "mensual";
+  const porMeses = frecuencia === "semestral" || frecuencia === "anual";
+  const meses = porMeses ? String(v.meses || "").replace(/[^\d,]/g, "") : "";
   if (!concepto) return { ok: false, error: "Falta el concepto" };
-  if (!(dia >= 1 && dia <= 31)) return { ok: false, error: "Día de pago no válido" };
-  if (frecuencia !== "mensual" && !meses) return { ok: false, error: "Indica en qué meses se paga (ej. 1,7)" };
+  if (frecuencia === "semanal" && !(dia >= 1 && dia <= 7)) return { ok: false, error: "Elige el día de la semana" };
+  if (frecuencia !== "semanal" && frecuencia !== "diaria" && !(dia >= 1 && dia <= 31)) return { ok: false, error: "Día de pago no válido" };
+  if (porMeses && !meses) return { ok: false, error: "Indica en qué meses se paga (ej. 1,7)" };
   const monto = Math.round(Number(v.monto) || 0);
   const variable = v.variable ? 1 : 0;
   if (v.id) {
     await env.DB.prepare("UPDATE gastos_fijos SET concepto = ?, monto = ?, dia = ?, frecuencia = ?, meses = ?, variable = ? WHERE id = ?")
-      .bind(concepto, monto, dia, frecuencia, meses, variable, Number(v.id)).run();
+      .bind(concepto, monto, dia || 1, frecuencia, meses, variable, Number(v.id)).run();
+    if (frecuencia === "semanal" || frecuencia === "diaria") {
+      // Fechas o montos por período cambian: se rehacen los pagos pendientes al volver a cargar.
+      await env.DB.prepare("DELETE FROM cuentas_pagar WHERE gasto_fijo_id = ? AND estado = 'pendiente'").bind(Number(v.id)).run();
+      return { ok: true };
+    }
     // Ajusta los pagos pendientes ya generados que aún no tienen monto real.
     await env.DB.prepare("UPDATE cuentas_pagar SET concepto = ?, monto = CASE WHEN estimado = 1 OR ? = 0 THEN ? ELSE monto END WHERE gasto_fijo_id = ? AND estado = 'pendiente'")
       .bind(concepto, variable, monto, Number(v.id)).run();
   } else {
     await env.DB.prepare("INSERT INTO gastos_fijos (concepto, monto, dia, frecuencia, meses, variable) VALUES (?,?,?,?,?,?)")
-      .bind(concepto, monto, dia, frecuencia, meses, variable).run();
+      .bind(concepto, monto, dia || 1, frecuencia, meses, variable).run();
   }
   return { ok: true };
 }
