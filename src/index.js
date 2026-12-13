@@ -771,8 +771,9 @@ async function cxpGuardar(env, body) {
   let vence = v.vence ? normalizarFechaISO(v.vence) : "";
   if (v.vence && !vence) return { ok: false, error: "Fecha de pago no reconocida: " + v.vence };
   if (!vence && proveedor) {
+    // Sin regla = contado (solo San Jorge y PF dan crédito): se paga el mismo día de la factura.
     const regla = await env.DB.prepare("SELECT * FROM reglas_pago WHERE proveedor = ?").bind(proveedor).first();
-    vence = calcularVence(regla, fechaDoc || hoyChile());
+    vence = calcularVence(regla || { tipo: "contado" }, fechaDoc || hoyChile());
   }
   if (!vence) return { ok: false, error: "Falta la fecha de pago (o define la regla de pago de " + (proveedor || "este proveedor") + ")" };
   if (v.id) {
@@ -805,6 +806,22 @@ async function cxpPagar(env, body) {
   const monto = Number(body.monto) > 0 ? Math.round(Number(body.monto)) : null;
   if (monto) await env.DB.prepare("UPDATE cuentas_pagar SET monto = ?, estimado = 0 WHERE id = ?").bind(monto, id).run();
   await env.DB.prepare("UPDATE cuentas_pagar SET estado = 'pagada', fecha_pago = ?, cuenta = ? WHERE id = ?").bind(fecha, cuenta, id).run();
+  return { ok: true };
+}
+
+// Suscripción push del panel de Finanzas (solo el dueño). Va en marin376.push_finanzas, separada de
+// push_subscriptions de Pedidos (celulares de los trabajadores). El aviso de las 9:00 lo manda marin-api.
+async function pushFinanzasGuardar(env, body) {
+  const sub = body.subscription;
+  if (!sub || !sub.endpoint || !sub.keys) return { ok: false, error: "Suscripción inválida" };
+  await env.DB.prepare(
+    "INSERT INTO push_finanzas (endpoint, p256dh, auth, creado) VALUES (?,?,?,?) ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth"
+  ).bind(sub.endpoint, sub.keys.p256dh, sub.keys.auth, hoyChile()).run();
+  return { ok: true };
+}
+async function pushFinanzasQuitar(env, body) {
+  if (!body.endpoint) return { ok: false, error: "Falta el endpoint" };
+  await env.DB.prepare("DELETE FROM push_finanzas WHERE endpoint = ?").bind(body.endpoint).run();
   return { ok: true };
 }
 
@@ -1949,6 +1966,12 @@ const _servidor = {
             break;
           case "cxp_pagar":
             result = await cxpPagar(env, body);
+            break;
+          case "push_finanzas_guardar":
+            result = env.LOCAL === "marin" ? await pushFinanzasGuardar(env, body) : { ok: false, error: "Usa local=marin" };
+            break;
+          case "push_finanzas_quitar":
+            result = env.LOCAL === "marin" ? await pushFinanzasQuitar(env, body) : { ok: false, error: "Usa local=marin" };
             break;
           case "cxp_eliminar":
             result = await cxpEliminar(env, body);
