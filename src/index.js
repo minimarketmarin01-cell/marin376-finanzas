@@ -684,6 +684,185 @@ async function financieroQuitarRevisar(env, body) {
   return { ok: true };
 }
 
+// ---------- Cuentas por pagar (facturas de proveedores + gastos fijos) ----------
+// Tablas cuentas_pagar, reglas_pago y gastos_fijos en el esquema de cada local.
+// Marcar "pagada" NO crea una fila en `registros`: los pagos ya entran por el cierre de caja
+// (efectivo) y por la cartola del banco (transferencias); crearla aquí los contaría dos veces.
+function hoyChile() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Santiago" }).format(new Date());
+}
+function sumarDias(iso, n) {
+  const d = new Date(iso + "T12:00:00Z");
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+// regla: { tipo: 'dia_semana' (valor 1=lunes..7=domingo) | 'dias' (valor = días de crédito) | 'contado' }
+function calcularVence(regla, fechaDoc) {
+  if (!regla || !fechaDoc) return null;
+  if (regla.tipo === "contado") return fechaDoc;
+  if (regla.tipo === "dias") return sumarDias(fechaDoc, Number(regla.valor) || 0);
+  if (regla.tipo === "dia_semana") {
+    const objetivo = (Number(regla.valor) || 1) % 7; // getUTCDay: 0=domingo
+    const dow = new Date(fechaDoc + "T12:00:00Z").getUTCDay();
+    let dif = (objetivo - dow + 7) % 7;
+    if (dif === 0) dif = 7; // llegó el mismo día de pago: se paga en la visita siguiente
+    return sumarDias(fechaDoc, dif);
+  }
+  return null;
+}
+function ultimoDiaMes(anio, mes) { return new Date(Date.UTC(anio, mes, 0)).getUTCDate(); }
+
+// Crea (una sola vez por período) los pagos de los gastos fijos del mes actual y el siguiente.
+async function generarGastosFijos(env) {
+  const gastos = (await env.DB.prepare("SELECT * FROM gastos_fijos WHERE activo = 1").all()).results || [];
+  if (!gastos.length) return;
+  const hoy = hoyChile();
+  let anio = Number(hoy.slice(0, 4)), mes = Number(hoy.slice(5, 7));
+  const periodos = [];
+  for (let i = 0; i < 2; i++) {
+    periodos.push({ anio, mes });
+    mes++; if (mes > 12) { mes = 1; anio++; }
+  }
+  const stmts = [];
+  for (const g of gastos) {
+    const meses = String(g.meses || "").split(",").map(x => Number(x.trim())).filter(Boolean);
+    let montoUsar = Number(g.monto) || 0;
+    if (Number(g.variable) === 1) {
+      const ult = await env.DB.prepare("SELECT monto FROM cuentas_pagar WHERE gasto_fijo_id = ? AND estimado = 0 ORDER BY vence DESC LIMIT 1").bind(g.id).first();
+      if (ult && Number(ult.monto) > 0) montoUsar = Number(ult.monto);
+    }
+    for (const p of periodos) {
+      if (g.frecuencia !== "mensual" && !meses.includes(p.mes)) continue;
+      const dia = Math.min(Math.max(1, Number(g.dia) || 1), ultimoDiaMes(p.anio, p.mes));
+      const periodo = p.anio + "-" + String(p.mes).padStart(2, "0");
+      const vence = periodo + "-" + String(dia).padStart(2, "0");
+      stmts.push(env.DB.prepare(
+        `INSERT INTO cuentas_pagar (tipo, concepto, vence, monto, estimado, gasto_fijo_id, periodo, origen)
+         VALUES ('gasto_fijo', ?, ?, ?, ?, ?, ?, 'GASTO_FIJO') ON CONFLICT (gasto_fijo_id, periodo) DO NOTHING`
+      ).bind(g.concepto, vence, montoUsar, Number(g.variable) === 1 ? 1 : 0, g.id, periodo));
+    }
+  }
+  if (stmts.length) await batchRun(env, stmts, 100);
+}
+
+async function payloadCuentasPagar(env) {
+  await generarGastosFijos(env);
+  const desde = sumarDias(hoyChile(), -45);
+  const cuentas = (await env.DB.prepare(
+    "SELECT * FROM cuentas_pagar WHERE estado = 'pendiente' OR fecha_pago >= ? ORDER BY vence, id"
+  ).bind(desde).all()).results || [];
+  const gastos = (await env.DB.prepare("SELECT * FROM gastos_fijos WHERE activo = 1 ORDER BY dia, concepto").all()).results || [];
+  const reglas = (await env.DB.prepare("SELECT * FROM reglas_pago ORDER BY proveedor").all()).results || [];
+  const proveedores = ((await env.DB.prepare("SELECT nombre FROM proveedores ORDER BY nombre").all()).results || []).map(r => r.nombre);
+  return { ok: true, hoy: hoyChile(), cuentas, gastos, reglas, proveedores };
+}
+
+async function cxpGuardar(env, body) {
+  const v = body.valores || {};
+  const tipo = v.tipo === "gasto_fijo" ? "gasto_fijo" : "proveedor";
+  const proveedor = String(v.proveedor || "").trim().toUpperCase();
+  const concepto = String(v.concepto || "").trim();
+  const monto = Math.round(Number(v.monto) || 0);
+  if (tipo === "proveedor" && !proveedor) return { ok: false, error: "Falta el proveedor" };
+  if (tipo === "gasto_fijo" && !concepto) return { ok: false, error: "Falta el concepto" };
+  if (monto <= 0) return { ok: false, error: "Falta el monto" };
+  const fechaDoc = v.fecha_doc ? normalizarFechaISO(v.fecha_doc) : "";
+  if (v.fecha_doc && !fechaDoc) return { ok: false, error: "Fecha de factura no reconocida: " + v.fecha_doc };
+  let vence = v.vence ? normalizarFechaISO(v.vence) : "";
+  if (v.vence && !vence) return { ok: false, error: "Fecha de pago no reconocida: " + v.vence };
+  if (!vence && proveedor) {
+    const regla = await env.DB.prepare("SELECT * FROM reglas_pago WHERE proveedor = ?").bind(proveedor).first();
+    vence = calcularVence(regla, fechaDoc || hoyChile());
+  }
+  if (!vence) return { ok: false, error: "Falta la fecha de pago (o define la regla de pago de " + (proveedor || "este proveedor") + ")" };
+  if (v.id) {
+    await env.DB.prepare(
+      `UPDATE cuentas_pagar SET proveedor = ?, concepto = ?, n_factura = ?, fecha_doc = ?, vence = ?, monto = ?, estimado = 0, nota = ? WHERE id = ?`
+    ).bind(proveedor || null, concepto || null, v.n_factura || null, fechaDoc || null, vence, monto, v.nota || null, Number(v.id)).run();
+    return { ok: true, id: Number(v.id), vence };
+  }
+  // Evita duplicar la misma factura (mismo proveedor + N°) si se carga dos veces.
+  if (proveedor && v.n_factura) {
+    const ya = await env.DB.prepare("SELECT id FROM cuentas_pagar WHERE proveedor = ? AND n_factura = ?").bind(proveedor, String(v.n_factura)).first();
+    if (ya) return { ok: false, error: "Ya existe la factura " + v.n_factura + " de " + proveedor };
+  }
+  await env.DB.prepare(
+    `INSERT INTO cuentas_pagar (tipo, proveedor, concepto, n_factura, fecha_doc, vence, monto, nota, origen) VALUES (?,?,?,?,?,?,?,?,?)`
+  ).bind(tipo, proveedor || null, concepto || null, v.n_factura || null, fechaDoc || null, vence, monto, v.nota || null, v.origen || "MANUAL").run();
+  return { ok: true, vence };
+}
+
+async function cxpPagar(env, body) {
+  const id = Number(body.id);
+  if (!id) return { ok: false, error: "Falta id" };
+  if (body.reabrir) {
+    await env.DB.prepare("UPDATE cuentas_pagar SET estado = 'pendiente', fecha_pago = NULL, cuenta = NULL WHERE id = ?").bind(id).run();
+    return { ok: true };
+  }
+  const cuenta = body.cuenta === "BANCO" ? "BANCO" : "EFECTIVO";
+  const fecha = body.fecha_pago ? normalizarFechaISO(body.fecha_pago) : hoyChile();
+  if (!fecha) return { ok: false, error: "Fecha de pago no reconocida" };
+  const monto = Number(body.monto) > 0 ? Math.round(Number(body.monto)) : null;
+  if (monto) await env.DB.prepare("UPDATE cuentas_pagar SET monto = ?, estimado = 0 WHERE id = ?").bind(monto, id).run();
+  await env.DB.prepare("UPDATE cuentas_pagar SET estado = 'pagada', fecha_pago = ?, cuenta = ? WHERE id = ?").bind(fecha, cuenta, id).run();
+  return { ok: true };
+}
+
+async function cxpEliminar(env, body) {
+  const id = Number(body.id);
+  if (!id) return { ok: false, error: "Falta id" };
+  await env.DB.prepare("DELETE FROM cuentas_pagar WHERE id = ?").bind(id).run();
+  return { ok: true };
+}
+
+async function cxpRegla(env, body) {
+  const proveedor = String(body.proveedor || "").trim().toUpperCase();
+  if (!proveedor) return { ok: false, error: "Falta el proveedor" };
+  const tipo = String(body.tipo || "");
+  if (!tipo) {
+    await env.DB.prepare("DELETE FROM reglas_pago WHERE proveedor = ?").bind(proveedor).run();
+    return { ok: true };
+  }
+  if (!["dia_semana", "dias", "contado"].includes(tipo)) return { ok: false, error: "Tipo de regla no válido" };
+  const valor = tipo === "contado" ? 0 : Number(body.valor);
+  if (tipo === "dia_semana" && !(valor >= 1 && valor <= 7)) return { ok: false, error: "Día de la semana no válido" };
+  if (tipo === "dias" && !(valor >= 0 && valor <= 120)) return { ok: false, error: "Días de crédito no válidos" };
+  await env.DB.prepare(
+    "INSERT INTO reglas_pago (proveedor, tipo, valor) VALUES (?,?,?) ON CONFLICT (proveedor) DO UPDATE SET tipo = excluded.tipo, valor = excluded.valor"
+  ).bind(proveedor, tipo, valor).run();
+  return { ok: true };
+}
+
+async function cxpGastoFijo(env, body) {
+  const v = body.valores || {};
+  if (v.id && v.activo === 0) {
+    await env.DB.prepare("UPDATE gastos_fijos SET activo = 0 WHERE id = ?").bind(Number(v.id)).run();
+    // Los pagos futuros aún no pagados de ese gasto ya no corresponden.
+    await env.DB.prepare("DELETE FROM cuentas_pagar WHERE gasto_fijo_id = ? AND estado = 'pendiente' AND vence >= ?").bind(Number(v.id), hoyChile()).run();
+    return { ok: true };
+  }
+  const concepto = String(v.concepto || "").trim();
+  const dia = Number(v.dia);
+  const frecuencia = ["mensual", "semestral", "anual"].includes(v.frecuencia) ? v.frecuencia : "mensual";
+  const meses = frecuencia === "mensual" ? "" : String(v.meses || "").replace(/[^\d,]/g, "");
+  if (!concepto) return { ok: false, error: "Falta el concepto" };
+  if (!(dia >= 1 && dia <= 31)) return { ok: false, error: "Día de pago no válido" };
+  if (frecuencia !== "mensual" && !meses) return { ok: false, error: "Indica en qué meses se paga (ej. 1,7)" };
+  const monto = Math.round(Number(v.monto) || 0);
+  const variable = v.variable ? 1 : 0;
+  if (v.id) {
+    await env.DB.prepare("UPDATE gastos_fijos SET concepto = ?, monto = ?, dia = ?, frecuencia = ?, meses = ?, variable = ? WHERE id = ?")
+      .bind(concepto, monto, dia, frecuencia, meses, variable, Number(v.id)).run();
+    // Ajusta los pagos pendientes ya generados que aún no tienen monto real.
+    await env.DB.prepare("UPDATE cuentas_pagar SET concepto = ?, monto = CASE WHEN estimado = 1 OR ? = 0 THEN ? ELSE monto END WHERE gasto_fijo_id = ? AND estado = 'pendiente'")
+      .bind(concepto, variable, monto, Number(v.id)).run();
+  } else {
+    await env.DB.prepare("INSERT INTO gastos_fijos (concepto, monto, dia, frecuencia, meses, variable) VALUES (?,?,?,?,?,?)")
+      .bind(concepto, monto, dia, frecuencia, meses, variable).run();
+  }
+  return { ok: true };
+}
+
 // Lectura de la foto del cuaderno. Por defecto usa Cloudflare Workers AI (gratis hasta ~10.000 "neuronas" al
 // día, sin clave ni créditos); si el Worker no tiene el binding AI, o LECTOR_FOTO = "claude", usa la API de
 // Claude (de pago). Los modelos de visión se prueban en orden y el primero que responda gana; se pueden
@@ -1707,6 +1886,7 @@ const _servidor = {
         if (action === "financiero" || action === "") {
           return json(await payloadFinanciero(env));
         }
+        if (action === "cxp") return json(await payloadCuentasPagar(env));
         if (action === "fechas_invalidas") {
           // Filas que payloadFinanciero excluye en silencio (WHERE fecha >= ?) porque su
           // `fecha` no está en formato ISO — sin esto, quedaban invisibles tanto en Registros
@@ -1763,6 +1943,21 @@ const _servidor = {
             break;
           case "financiero_quitar_revisar":
             result = await financieroQuitarRevisar(env, body);
+            break;
+          case "cxp_guardar":
+            result = await cxpGuardar(env, body);
+            break;
+          case "cxp_pagar":
+            result = await cxpPagar(env, body);
+            break;
+          case "cxp_eliminar":
+            result = await cxpEliminar(env, body);
+            break;
+          case "cxp_regla":
+            result = await cxpRegla(env, body);
+            break;
+          case "cxp_gasto_fijo":
+            result = await cxpGastoFijo(env, body);
             break;
           case "ingesta_cartola_finanzas":
             result = { ok: true, resultado: await ingestarCartolaDesdeFilas(env, body.filas || [], body.archivo || "cartola.xlsx") };
