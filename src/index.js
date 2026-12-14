@@ -780,7 +780,13 @@ async function payloadCuentasPagar(env) {
   const gastos = (await env.DB.prepare("SELECT * FROM gastos_fijos WHERE activo = 1 ORDER BY dia, concepto").all()).results || [];
   const reglas = (await env.DB.prepare("SELECT * FROM reglas_pago ORDER BY proveedor").all()).results || [];
   const proveedores = ((await env.DB.prepare("SELECT nombre FROM proveedores ORDER BY nombre").all()).results || []).map(r => r.nombre);
-  return { ok: true, hoy: hoyChile(), cuentas, gastos, reglas, proveedores };
+  // Recordatorios fijos (configuracion.recordatorios_diarios, una línea cada uno): se muestran siempre arriba.
+  let recordatorios = [];
+  try {
+    const r = await env.DB.prepare("SELECT valor FROM configuracion WHERE clave = 'recordatorios_diarios'").first();
+    recordatorios = String((r && r.valor) || "").split("\n").map(x => x.trim()).filter(Boolean);
+  } catch (_) {}
+  return { ok: true, hoy: hoyChile(), cuentas, gastos, reglas, proveedores, recordatorios };
 }
 
 async function cxpGuardar(env, body) {
