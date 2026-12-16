@@ -23,6 +23,7 @@ const worker = {
 servir({
   worker,
   nombre: "rossy-api",
+  pedirClaveApp: true, // páginas del plan de pago: piden la clave APP_CLAVE cuando ese secreto existe
   prefijoSecretos: "rossy",
   armarEnv: () => ({ DB: crearDB(transporteDirecto("ejecutar_sql_rossy")) })
 });
